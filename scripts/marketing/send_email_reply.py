@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import imaplib
 import json
+import os
 import smtplib
 import ssl
 import sys
@@ -12,6 +14,34 @@ from email.mime.text import MIMEText
 from email.mime.base import MIMEBase
 from email import encoders
 from email.utils import formatdate, make_msgid
+
+
+def quote_imap_folder(folder: str) -> str:
+    return '"' + folder.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def append_to_sent_folder(
+    *,
+    imap_host: str | None,
+    imap_port: int,
+    imap_user: str | None,
+    imap_password: str | None,
+    sent_folder: str,
+    raw_message: str,
+) -> bool:
+    """Save the SMTP-sent RFC822 message into IMAP Sent so the real mailbox stays in sync."""
+    if not imap_host or not imap_user or not imap_password:
+        return False
+
+    ctx = ssl.create_default_context()
+    with imaplib.IMAP4_SSL(imap_host, imap_port, ssl_context=ctx) as mail:
+        mail.login(imap_user, imap_password)
+        quoted_folder = quote_imap_folder(sent_folder)
+        status, _ = mail.select(quoted_folder)
+        if status != "OK":
+            mail.create(quoted_folder)
+        status, _ = mail.append(quoted_folder, "\\Seen", None, raw_message.encode("utf-8"))
+        return status == "OK"
 
 
 def send_reply(
@@ -29,6 +59,11 @@ def send_reply(
     references: str | None = None,
     ics_attachment: str | None = None,
     ics_method: str = "REPLY",
+    imap_host: str | None = None,
+    imap_port: int = 993,
+    imap_user: str | None = None,
+    imap_password: str | None = None,
+    sent_folder: str = "Sent",
 ) -> dict[str, str]:
     recipients = [addr.strip() for addr in to.split(",") if addr.strip()]
     if not recipients:
@@ -64,15 +99,30 @@ def send_reply(
         msg.attach(part)
 
     all_recipients = recipients + cc_list
+    raw_message = msg.as_string()
     ctx = ssl.create_default_context()
     with smtplib.SMTP_SSL(smtp_host, smtp_port, context=ctx) as server:
         server.login(user, password)
-        server.sendmail(user, all_recipients, msg.as_string())
+        server.sendmail(user, all_recipients, raw_message)
+
+    try:
+        sent_appended = append_to_sent_folder(
+            imap_host=imap_host,
+            imap_port=imap_port,
+            imap_user=imap_user,
+            imap_password=imap_password,
+            sent_folder=sent_folder,
+            raw_message=raw_message,
+        )
+    except Exception:
+        # SMTP succeeded; IMAP Sent-copy failure should not double-send the message.
+        sent_appended = False
 
     return {
         "message_id": message_id.strip("<>"),
         "to": ", ".join(recipients),
         "subject": subject,
+        "sent_appended": str(sent_appended).lower(),
     }
 
 
@@ -87,7 +137,7 @@ def main() -> int:
             smtp_host=payload["smtpHost"],
             smtp_port=int(payload.get("smtpPort", 465)),
             user=payload["user"],
-            password=payload["password"],
+            password=os.environ.get("SMTP_PASSWORD") or payload.get("password", ""),
             to=payload["to"],
             subject=payload["subject"],
             body=payload["body"],
@@ -97,6 +147,11 @@ def main() -> int:
             references=payload.get("references"),
             ics_attachment=payload.get("icsAttachment"),
             ics_method=str(payload.get("icsMethod") or "REPLY"),
+            imap_host=payload.get("imapHost"),
+            imap_port=int(payload.get("imapPort", 993)),
+            imap_user=payload.get("imapUser"),
+            imap_password=os.environ.get("IMAP_PASSWORD") or payload.get("imapPassword"),
+            sent_folder=str(payload.get("sentFolder") or "Sent"),
         )
         print(json.dumps({"ok": True, **result}))
         return 0
