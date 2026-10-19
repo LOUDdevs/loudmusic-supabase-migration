@@ -335,7 +335,33 @@ def push_event(
             auth=(user, password),
             headers=headers,
         )
-        resp.raise_for_status()
+        status_code = resp.status_code if isinstance(resp.status_code, int) else 200
+        if status_code == 412 and not existing_href:
+            headers.pop("If-None-Match", None)
+            resp = client.put(
+                href,
+                content=sanitized.encode("utf-8"),
+                auth=(user, password),
+                headers=headers,
+            )
+            status_code = resp.status_code if isinstance(resp.status_code, int) else 200
+        elif status_code == 400 and not existing_href and "uid already exists" in (resp.text or "").lower():
+            # SabreDAV reports the same idempotency conflict as 400 for some
+            # calendar objects instead of 412.
+            headers.pop("If-None-Match", None)
+            resp = client.put(
+                href,
+                content=sanitized.encode("utf-8"),
+                auth=(user, password),
+                headers=headers,
+            )
+            status_code = resp.status_code if isinstance(resp.status_code, int) else 200
+        if status_code >= 400:
+            detail = (resp.text or "").strip().replace("\\n", " ")[:500]
+            raise RuntimeError(
+                f"CalDAV PUT returned HTTP {status_code} for {href}"
+                + (f": {detail}" if detail else "")
+            )
     log.info("pushed event %s -> %s", ical_uid, href)
     return href
 

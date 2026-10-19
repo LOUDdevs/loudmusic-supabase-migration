@@ -85,7 +85,7 @@ def _query_zernio_week(sb, week_start: datetime) -> dict:
     iso_start = week_start.isoformat()
     iso_end = week_end.isoformat()
 
-    accounts = sb.table("zernio_accounts").select("external_id,platform,display_name,is_active").eq("is_active", True).execute().data or []
+    accounts = sb.table("zernio_accounts").select("external_account_id,platform,display_name,is_active").eq("is_active", True).execute().data or []
     published = (
         sb.table("zernio_posts")
         .select("id,platform", count="exact")

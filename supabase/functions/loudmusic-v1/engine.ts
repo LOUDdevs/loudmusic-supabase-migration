@@ -13,9 +13,11 @@
 // types) apply to real internal data (tasks, tags, custom fields, contacts,
 // opportunities) rather than faking an external effect; send_email/send_sms
 // queue a real row in the provider-neutral funnel_outbound_queue for human
-// review, since no email/SMS provider is configured in this codebase.
+// review, while approved SMS rows are delivered through Twilio when its
+// Supabase Edge Function secrets are configured.
 
 import { dbFetch, json, first, type DbRow } from "./_shared.ts";
+import { normalizeE164, sendTwilioSms } from "./twilio-sms.ts";
 
 const ENGINE_SECRET = Deno.env.get("ENGINE_SECRET") ?? "";
 const BATCH_SIZE = 50;
@@ -28,6 +30,70 @@ async function contactRow(contactId: string | null | undefined): Promise<DbRow |
   if (!contactId) return null;
   const response = await dbFetch(`crm_contacts?id=eq.${contactId}&select=*&limit=1`);
   return first<DbRow>(response.ok ? await response.json() : []);
+}
+
+async function processApprovedSms() {
+  const empty = { claimed: 0, sent: 0, failed: 0 };
+  let response: Response;
+  try {
+    response = await dbFetch("funnel_outbound_queue?channel=eq.sms&status=eq.approved&select=id,recipient,body,idempotency_key&order=created_at.asc&limit=25");
+  } catch {
+    return empty;
+  }
+  if (!response.ok) return empty;
+
+  const rows = (await response.json()) as DbRow[];
+  let claimed = 0;
+  let sent = 0;
+  let failed = 0;
+
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const id = String(row.id ?? "");
+    if (!id) continue;
+
+    let claimResponse: Response;
+    try {
+      claimResponse = await dbFetch(
+        `funnel_outbound_queue?id=eq.${encodeURIComponent(id)}&status=eq.approved`,
+        {
+          method: "PATCH",
+          headers: { Prefer: "return=representation" },
+          body: JSON.stringify({ status: "sending", provider: "twilio" }),
+        },
+      );
+    } catch {
+      continue;
+    }
+    if (!claimResponse.ok) continue;
+    const claimedRows = await claimResponse.json() as DbRow[];
+    if (!Array.isArray(claimedRows) || claimedRows.length === 0) continue;
+    claimed++;
+
+    const recipient = normalizeE164(row.recipient);
+    const result = await sendTwilioSms({
+      to: recipient ?? String(row.recipient ?? ""),
+      body: String(row.body ?? ""),
+      idempotencyKey: String(row.idempotency_key ?? id),
+    });
+
+    const update = result.ok
+      ? { status: "sent", sent_at: new Date().toISOString(), failure_reason: null }
+      : { status: "failed", failure_reason: result.errorCode };
+    try {
+      await dbFetch(`funnel_outbound_queue?id=eq.${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { Prefer: "return=minimal" },
+        body: JSON.stringify(update),
+      });
+    } catch {
+      // The provider call remains idempotent on the next approved retry.
+    }
+
+    if (result.ok) sent++;
+    else failed++;
+  }
+
+  return { claimed, sent, failed };
 }
 
 // ---------------------------------------------------------------------------
@@ -240,6 +306,11 @@ async function runFailedExecutionRetries() {
 
 export async function runEngineTick(request: Request) {
   if (!ENGINE_SECRET || request.headers.get("x-engine-secret") !== ENGINE_SECRET) return json(request, { error: "Unauthorized" }, 401);
-  const [sequencesAdvanced, retriesRun, automationsFired] = await Promise.all([advanceSequences(), runFailedExecutionRetries(), fireEventAutomations()]);
-  return ok(request, { data: { sequencesAdvanced, retriesRun, automationsFired, at: new Date().toISOString() } });
+  const [sequencesAdvanced, retriesRun, automationsFired, sms] = await Promise.all([
+    advanceSequences(),
+    runFailedExecutionRetries(),
+    fireEventAutomations(),
+    processApprovedSms(),
+  ]);
+  return ok(request, { data: { sequencesAdvanced, retriesRun, automationsFired, sms, at: new Date().toISOString() } });
 }

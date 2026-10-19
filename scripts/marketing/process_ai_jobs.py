@@ -39,6 +39,7 @@ from supabase import create_client
 
 from . import meeting_intel
 from ._common import configure_logging, getenv_required
+from .derrick_voice import ensure_voice_prompt, voice_prompt_block
 
 log = configure_logging("process_ai_jobs")
 OPENROUTER_SCRIPT = Path.home() / ".hermes/skills/openclaw-imports/openrouter/scripts/chat.py"
@@ -66,15 +67,6 @@ EMAIL_TASK_TO_OPENROUTER = {
     "improve_draft": ("rewrite", "Improve this email draft per user instructions."),
     "classify_intent": ("classify", "Classify email intent, urgency, and suggested CRM action."),
 }
-
-DERRICK_VOICE_RULES = """Derrick voice rules:
-- Spoken-first, direct, warm, and specific. Write like one person replying to one person.
-- Use simple language: traction, momentum, make a living from music, systems, real next step.
-- No corporate filler: leverage, synergy, game-changing, next-level, I hope this finds you well, just checking in.
-- No hype, emoji walls, hashtags, fake urgency, or invented proof/results.
-- Avoid em dashes as a habit. Use commas, periods, and line breaks.
-- If the thread lacks enough context, ask one grounded clarifying question instead of pretending.
-"""
 
 LOUDMUSIC_CONTEXT = """LOUDmusic context:
 - Current phase: Phase 0 / pre-launch. Artist track is the default public motion.
@@ -123,7 +115,7 @@ def _resolve_sendpilot_prompt(input_json: dict) -> tuple[str, dict]:
     stored = (input_json or {}).get("promptBody")
     intel = (input_json or {}).get("meetingIntel") or {}
     if stored:
-        return stored, intel
+        return ensure_voice_prompt(stored), intel
     return build_prompt("draft_reply", input_json, service="sendpilot"), intel
 
 
@@ -137,7 +129,7 @@ def build_prompt(task_type: str, input_json: dict, service: str = "sendpilot") -
 
     label = "Email thread" if service == "email" else "LinkedIn conversation"
     service_rules = EMAIL_REPLY_RULES if service == "email" else LINKEDIN_REPLY_RULES
-    lines = [instruction, "", DERRICK_VOICE_RULES, LOUDMUSIC_CONTEXT, service_rules]
+    lines = [instruction, "", voice_prompt_block(), LOUDMUSIC_CONTEXT, service_rules]
     if user_instructions:
         lines.append(f"User instructions: {user_instructions}")
         lines.append("")

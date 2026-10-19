@@ -6,10 +6,37 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
 }
 
-function jsonResponse(body: unknown, status = 200) {
+const publicReadCacheControl = 'public, max-age=60, stale-while-revalidate=300'
+
+// Keep public reads narrow: omit photos/contact_data, search_vector, and internal status fields.
+const STUDIO_PUBLIC_FIELDS = 'id,slug,name,address,city,state,zip,phone,email,website,description,genres,moods,lat,lng,google_place_id,rating,review_count,price_level,hours,amenities,equipment,social_urls,created_at,updated_at'
+
+function isPublicCacheableRequest(req: Request): boolean {
+  const anonKey = Deno.env.get('SUPABASE_ANON_KEY') ?? ''
+  const authorization = req.headers.get('Authorization') ?? ''
+  const apikey = req.headers.get('apikey') ?? ''
+  const isPublishableAuthorization = authorization.startsWith('Bearer sb_publishable_')
+  const isServiceApiKey = apikey.startsWith('sb_secret_') || /^eyJ[^.]+\.[^.]+\.[^.]+$/.test(apikey) && (() => {
+    try {
+      const payload = JSON.parse(atob(apikey.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')))
+      return payload.role === 'service_role'
+    } catch (_) { return false }
+  })()
+  const isAnonymousAuthorization = !authorization || authorization === anonKey || authorization === `Bearer ${anonKey}` || isPublishableAuthorization
+  return isAnonymousAuthorization && !isServiceApiKey
+}
+
+function jsonResponse(body: unknown, status = 200, cachePublicRead = false) {
+  const headers: Record<string, string> = { ...corsHeaders, 'Content-Type': 'application/json' }
+  if (cachePublicRead && status >= 200 && status < 300) {
+    headers['Cache-Control'] = publicReadCacheControl
+    headers['Vary'] = 'Authorization, apikey'
+  } else {
+    headers['Cache-Control'] = 'no-store'
+  }
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    headers,
   })
 }
 
@@ -22,6 +49,12 @@ function parseNumber(value: string | null, fallback?: number): number | null {
 function boundedLimit(value: string | null, fallback: number, maximum = 100): number {
   const parsed = parseNumber(value, fallback) ?? fallback
   return Math.min(Math.max(Math.trunc(parsed), 1), maximum)
+}
+
+// Zero-based offset; clamping bounds database work while preserving the first-page default.
+function boundedOffset(value: string | null, maximum = 10000): number {
+  const parsed = parseNumber(value, 0) ?? 0
+  return Math.min(Math.max(Math.trunc(parsed), 0), maximum)
 }
 
 function distanceMiles(lat1: number, lng1: number, lat2: number, lng2: number): number {
@@ -51,42 +84,45 @@ serve(async (req) => {
 
     if (path === '/api/studios') {
       const limit = boundedLimit(url.searchParams.get('limit'), 100)
+      const offset = boundedOffset(url.searchParams.get('offset'))
       const { data, error } = await supabase
         .from('studios')
-        .select('*')
-        .limit(limit)
+        .select(STUDIO_PUBLIC_FIELDS)
+        .order('id')
+        .range(offset, offset + limit - 1)
       if (error) throw error
-      return jsonResponse({ success: true, data })
+      return jsonResponse({ success: true, data }, 200, isPublicCacheableRequest(req))
     }
 
     if (path.match(/^\/api\/studio\/[^\/]+$/)) {
       const slug = path.split('/').pop()
       const { data, error } = await supabase
         .from('studios')
-        .select('*')
+        .select(STUDIO_PUBLIC_FIELDS)
         .eq('slug', slug)
         .single()
       if (error) throw error
-      return jsonResponse(data)
+      return jsonResponse(data, 200, isPublicCacheableRequest(req))
     }
 
     if (path === '/api/search') {
       const q = url.searchParams.get('q') || ''
       const limit = boundedLimit(url.searchParams.get('limit'), 50)
+      const offset = boundedOffset(url.searchParams.get('offset'))
       const { data, error } = await supabase
         .from('studios')
-        .select('*')
+        .select(STUDIO_PUBLIC_FIELDS)
         .ilike('name', `%${q}%`)
-        .limit(limit)
+        .range(offset, offset + limit - 1)
       if (error) throw error
-      return jsonResponse({ success: true, data })
+      return jsonResponse({ success: true, data }, 200, isPublicCacheableRequest(req))
     }
 
     if (path === '/api/nearby') {
       const lat = parseNumber(url.searchParams.get('lat'))
       const lng = parseNumber(url.searchParams.get('lng'))
       const radius = parseNumber(url.searchParams.get('radius'), 25)
-      const limit = Math.min(Math.max(parseNumber(url.searchParams.get('limit'), 50) ?? 50, 1), 100)
+      const limit = boundedLimit(url.searchParams.get('limit'), 50)
 
       if (lat === null || lng === null || radius === null || radius <= 0) {
         return jsonResponse({ detail: 'lat, lng, and positive radius are required' }, 400)
@@ -97,14 +133,14 @@ serve(async (req) => {
 
       const { data, error } = await supabase
         .from('studios')
-        .select('*')
+        .select(STUDIO_PUBLIC_FIELDS)
         .not('lat', 'is', null)
         .not('lng', 'is', null)
         .gte('lat', lat - latDelta)
         .lte('lat', lat + latDelta)
         .gte('lng', lng - lngDelta)
         .lte('lng', lng + lngDelta)
-        .limit(500)
+        .range(0, 499)
 
       if (error) throw error
 
@@ -117,7 +153,7 @@ serve(async (req) => {
         .sort((a, b) => a.distance_miles - b.distance_miles)
         .slice(0, limit)
 
-      return jsonResponse({ success: true, data: nearby })
+      return jsonResponse({ success: true, data: nearby }, 200, true)
     }
 
     return jsonResponse({ detail: 'Not Found' }, 404)

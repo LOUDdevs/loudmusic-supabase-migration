@@ -38,6 +38,7 @@ from typing import Any
 from supabase import create_client
 
 from . import meeting_intel
+from .derrick_voice import voice_prompt_block
 from ._common import configure_logging, getenv_required
 
 log = configure_logging("enqueue_sendpilot_drafts")
@@ -371,6 +372,8 @@ def _legacy_prompt_body(conv: dict, messages: list[dict]) -> str:
     """
     parts = [
         "Draft a LinkedIn DM reply in Derrick McMichael II's voice.",
+        "",
+        voice_prompt_block(),
         "",
         "Use the full thread context below. Do not make a generic reply. "
         "Draft a concise LinkedIn reply in Derrick McMichael II's voice: warm, "

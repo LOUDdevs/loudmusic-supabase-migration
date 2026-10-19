@@ -12,6 +12,7 @@ import * as sequences from "./sequences.ts";
 import * as messageTemplates from "./message-templates.ts";
 import * as automations from "./automations.ts";
 import * as reports from "./reports.ts";
+import * as redirects from "./redirects.ts";
 import { runEngineTick } from "./engine.ts";
 
 const VERSION = "1.1.0";
@@ -58,20 +59,61 @@ async function dashboard(request: Request) {
   return json(request, { data: { viewer: viewer.user, counts: { contacts, threads, tasks, artists, funnels, workflows, events }, recentContacts: contactsResponse.ok ? await contactsResponse.json() : [], recentTasks: tasksResponse.ok ? await tasksResponse.json() : [], legacyFeatures } });
 }
 
+function contactView(row: DbRow): DbRow {
+  return {
+    id: row.id,
+    contactType: row.contact_type ?? "person",
+    firstName: row.first_name ?? null,
+    lastName: row.last_name ?? null,
+    displayName: row.display_name ?? null,
+    primaryEmail: row.primary_email ?? null,
+    primaryPhone: row.primary_phone ?? null,
+    jobTitle: row.job_title ?? null,
+    website: row.website ?? null,
+    location: row.location ?? null,
+    timezone: row.timezone ?? null,
+    socialProfiles: row.social_profiles ?? {},
+    lifecycleStage: row.lifecycle_stage ?? "lead",
+    leadStatus: row.lead_status ?? null,
+    leadScore: Number(row.lead_score ?? 0),
+    ownerId: row.owner_user_id ?? row.owner_id ?? null,
+    teamId: row.team_id ?? null,
+    source: row.lead_source ?? row.source ?? null,
+    originalSource: row.original_source ?? null,
+    latestSource: row.latest_source ?? null,
+    originalCampaignId: row.original_campaign_id ?? null,
+    latestCampaignId: row.latest_campaign_id ?? null,
+    originalFunnelId: row.original_funnel_id ?? null,
+    latestFunnelId: row.latest_funnel_id ?? null,
+    consentStatus: row.consent_status ?? "unknown",
+    communicationPreferences: row.communication_preferences ?? {},
+    lastContactedAt: row.last_contacted_at ?? null,
+    lastEngagementAt: row.last_engagement_at ?? null,
+    nextFollowUpAt: row.next_follow_up_at ?? null,
+    estimatedValue: row.estimated_value ?? null,
+    customerValue: row.customer_value ?? null,
+    isArchived: Boolean(row.deleted_at ?? row.archived_at),
+    customFields: row.custom_fields ?? {},
+    createdAt: row.created_at,
+    updatedAt: row.updated_at ?? row.created_at,
+  };
+}
+
 async function contacts(request: Request) {
   const viewer = await requireViewer(request);
   if ("error" in viewer) return json(request, { error: viewer.error }, viewer.status);
   const url = new URL(request.url); const query = (url.searchParams.get("q") ?? "").trim();
-  const page = Math.max(1, Number(url.searchParams.get("page") ?? 1) || 1); const perPage = Math.min(100, Math.max(10, Number(url.searchParams.get("per_page") ?? 25) || 25));
+  const page = Math.max(1, Number(url.searchParams.get("page") ?? 1) || 1); const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get("pageSize") ?? url.searchParams.get("per_page") ?? 25) || 25));
   const lifecycle = (url.searchParams.get("lifecycle") ?? "").trim(); const relationship = (url.searchParams.get("relationship") ?? "").trim();
-  const sortMap: Record<string, string> = { name: "display_name", created: "created_at", follow_up: "next_follow_up_at", contacted: "last_contacted_at", lifecycle: "lifecycle_stage" };
-  const sort = sortMap[url.searchParams.get("sort") ?? "created"] ?? "created_at"; const dir = url.searchParams.get("dir") === "asc" ? "asc" : "desc";
-  const params = new URLSearchParams({ workspace_id: `eq.${viewer.user.workspaceId}`, deleted_at: "is.null", select: "id,display_name,primary_email,primary_phone,lifecycle_stage,relationship_status,lead_source,owner_user_id,last_contacted_at,next_follow_up_at,custom_fields,created_at", order: `${sort}.${dir}.nullslast`, limit: String(perPage), offset: String((page - 1) * perPage) });
+  const rawSort = url.searchParams.get("sort") ?? "-createdAt"; const descending = rawSort.startsWith("-");
+  const sortMap: Record<string, string> = { name: "display_name", displayName: "display_name", created: "created_at", createdAt: "created_at", follow_up: "next_follow_up_at", nextFollowUpAt: "next_follow_up_at", contacted: "last_contacted_at", lastContactedAt: "last_contacted_at", lifecycle: "lifecycle_stage", lifecycleStage: "lifecycle_stage" };
+  const sort = sortMap[descending ? rawSort.slice(1) : rawSort] ?? "created_at"; const dir = descending ? "desc" : "asc";
+  const params = new URLSearchParams({ workspace_id: `eq.${viewer.user.workspaceId}`, deleted_at: "is.null", select: "*", order: `${sort}.${dir}.nullslast`, limit: String(pageSize), offset: String((page - 1) * pageSize) });
   if (query) { const safe = query.replace(/[^a-zA-Z0-9 @._+-]/g, ""); params.set("or", `(display_name.ilike.*${safe}*,primary_email.ilike.*${safe}*,primary_phone.ilike.*${safe}*)`); }
   if (lifecycle) params.set("lifecycle_stage", `eq.${encodeURIComponent(lifecycle)}`); if (relationship) params.set("relationship_status", `eq.${encodeURIComponent(relationship)}`);
   const response = await dbFetch(`crm_contacts?${params}`, { headers: { Prefer: "count=exact" } }); const rows = response.ok ? await response.json() : [];
   const range = response.headers.get("content-range") ?? "*/0"; const total = Number(range.split("/")[1] ?? rows.length) || rows.length;
-  return json(request, { data: { contacts: rows, total, page, per_page: perPage, pages: Math.max(1, Math.ceil(total / perPage)) } });
+  return json(request, { data: { items: (rows as DbRow[]).map(contactView), meta: { page, pageSize, totalCount: total, totalPages: Math.max(1, Math.ceil(total / pageSize)) } } });
 }
 
 async function updateContact(request: Request, id: string) {
@@ -100,7 +142,7 @@ async function contactDetail(request: Request, id: string) {
   const contactResponse = await dbFetch(`crm_contacts?id=eq.${encodeURIComponent(id)}&workspace_id=eq.${w}&select=*&limit=1`);
   const contact = first(contactResponse.ok ? await contactResponse.json() : []);
   if (!contact) return json(request, { error: "Contact not found" }, 404);
-  return json(request, { data: contact });
+  return json(request, { data: contactView(contact) });
 }
 
 async function pipelines(request: Request) {
@@ -628,6 +670,41 @@ async function lead(request: Request) {
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TASK_SORTS: Record<string, string> = { created: "created_at", due: "due_at", priority: "priority", updated: "updated_at", title: "title" };
 
+function taskPriorityValue(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === "number") return value;
+  const normalized = String(value).trim().toLowerCase();
+  if (/^\d+$/.test(normalized)) return Number(normalized);
+  return ({ low: 2, medium: 5, high: 7, urgent: 9 } as Record<string, number>)[normalized];
+}
+
+function taskPriorityLabel(value: unknown): string {
+  const number = Number(value ?? 5);
+  if (number >= 8) return "urgent";
+  if (number >= 6) return "high";
+  if (number <= 2) return "low";
+  return "medium";
+}
+
+function rowToTask(row: DbRow): DbRow {
+  return {
+    id: row.id,
+    title: row.title,
+    description: row.description ?? null,
+    taskType: row.task_type ?? "general_task",
+    contactId: row.contact_id ?? null,
+    opportunityId: row.opportunity_id ?? row.deal_id ?? null,
+    ownerId: row.owner_user_id ?? null,
+    priority: taskPriorityLabel(row.priority),
+    status: row.completed_at ? "completed" : "open",
+    dueAt: row.due_at ?? null,
+    completedAt: row.completed_at ?? null,
+    origin: row.origin ?? "manually_logged",
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 function optionalUuid(value: unknown) {
   if (value === undefined || value === null || value === "") return null;
   return UUID_RE.test(String(value)) ? String(value) : undefined;
@@ -684,24 +761,41 @@ async function tasks(request: Request) {
   const viewer = await requireViewer(request);
   if ("error" in viewer) return json(request, { error: viewer.error }, viewer.status);
   const url = new URL(request.url); const workspaceId = viewer.user.workspaceId;
-  const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") ?? 25) || 25));
-  const offset = Math.max(0, Number(url.searchParams.get("offset") ?? 0) || 0);
-  const params = new URLSearchParams({ workspace_id: `eq.${workspaceId}`, select: "id,title,description,contact_id,deal_id,due_at,completed_at,priority,owner_user_id,created_at,updated_at", limit: String(limit), offset: String(offset), order: `${TASK_SORTS[url.searchParams.get("sort") ?? "created"] ?? "created_at"}.${url.searchParams.get("order") === "asc" ? "asc" : "desc"}.nullslast` });
-  const contactId = url.searchParams.get("contact_id"); const dealId = url.searchParams.get("deal_id");
+  const page = Math.max(1, Number(url.searchParams.get("page") ?? 1) || 1);
+  const pageSize = Math.min(200, Math.max(1, Number(url.searchParams.get("pageSize") ?? url.searchParams.get("limit") ?? 25) || 25));
+  const offset = Math.max(0, (page - 1) * pageSize);
+  const rawSort = url.searchParams.get("sort") ?? "-createdAt";
+  const descending = rawSort.startsWith("-");
+  const sort = TASK_SORTS[descending ? rawSort.slice(1) : rawSort] ?? "created_at";
+  const params = new URLSearchParams({ workspace_id: `eq.${workspaceId}`, select: "id,title,description,contact_id,deal_id,opportunity_id,due_at,completed_at,priority,owner_user_id,created_at,updated_at", limit: String(pageSize), offset: String(offset), order: `${sort}.${descending ? "desc" : "asc"}.nullslast` });
+  const contactId = url.searchParams.get("contactId") ?? url.searchParams.get("contact_id");
+  const opportunityId = url.searchParams.get("opportunityId") ?? url.searchParams.get("deal_id");
+  const ownerId = url.searchParams.get("ownerId");
   if (contactId && UUID_RE.test(contactId)) params.set("contact_id", `eq.${contactId}`);
-  if (dealId && UUID_RE.test(dealId)) params.set("deal_id", `eq.${dealId}`);
-  if (url.searchParams.get("completed") === "open") params.set("completed_at", "is.null");
-  if (url.searchParams.get("completed") === "done") params.set("completed_at", "not.is.null");
+  if (opportunityId && UUID_RE.test(opportunityId)) params.set("or", `(opportunity_id.eq.${opportunityId},deal_id.eq.${opportunityId})`);
+  if (ownerId && UUID_RE.test(ownerId)) params.set("owner_user_id", `eq.${ownerId}`);
+  const status = url.searchParams.get("status");
+  if (status === "open" || url.searchParams.get("completed") === "open") params.set("completed_at", "is.null");
+  if (status === "completed" || url.searchParams.get("completed") === "done") params.set("completed_at", "not.is.null");
+  if (url.searchParams.get("overdue") === "true") {
+    params.set("completed_at", "is.null");
+    params.set("due_at", `lt.${new Date().toISOString()}`);
+  }
+  const dueAfter = url.searchParams.get("dueAfter"); const dueBefore = url.searchParams.get("dueBefore");
+  if (dueAfter) params.set("due_at", `gte.${dueAfter}`);
+  if (dueBefore) params.set("due_at", `lte.${dueBefore}`);
+  const query = (url.searchParams.get("q") ?? "").trim().replace(/[^a-zA-Z0-9 @._-]/g, "");
+  if (query) params.set("title", `ilike.*${query}*`);
   const response = await dbFetch(`crm_tasks?${params}`, { headers: { Prefer: "count=exact" } }); const rows = response.ok ? await response.json() : [];
   const range = response.headers.get("content-range") ?? "*/0"; const total = Number(range.split("/")[1] ?? rows.length) || rows.length;
-  return json(request, { data: { tasks: rows, total, limit, offset } });
+  return json(request, { data: { items: rows.map(rowToTask), meta: { page, pageSize, totalCount: total, totalPages: Math.max(1, Math.ceil(total / pageSize)) } } });
 }
 
 function normalizedTask(body: DbRow, workspaceId: string, userId: string, isCreate: boolean): { task?: DbRow; error?: string } {
   const title = String(body.title ?? "").trim().slice(0, 200);
   if (isCreate && !title) return { error: "Task title is required" };
   if (!isCreate && body.title !== undefined && !title) return { error: "Task title cannot be empty" };
-  const priority = body.priority === undefined ? undefined : Number(body.priority);
+  const priority = taskPriorityValue(body.priority);
   if (priority !== undefined && (!Number.isInteger(priority) || priority < 0 || priority > 9)) return { error: "Priority must be an integer from 0 to 9" };
   const due = optionalTimestamp(body.due_at); const completed = optionalTimestamp(body.completed_at);
   if (due === undefined || completed === undefined) return { error: "Task dates must be valid ISO timestamps" };
@@ -759,6 +853,23 @@ const COMPANY_SORTS: Record<string, string> = {
   name: "name", created: "created_at", createdAt: "created_at", updated: "updated_at", updatedAt: "updated_at", industry: "industry",
 };
 
+function companyView(row: DbRow): DbRow {
+  return {
+    ...row,
+    employeeCount: row.employee_count ?? null,
+    ownerId: row.owner_id ?? null,
+    teamId: row.team_id ?? null,
+    isArchived: Boolean(row.archived_at),
+    logoUrl: row.logo_url ?? null,
+    coverImageUrl: row.cover_image_url ?? null,
+    companySize: row.company_size ?? null,
+    foundedYear: row.founded_year ?? null,
+    headquarters: row.headquarters ?? null,
+    socialLinks: row.social_links ?? {},
+    publicSlug: row.public_slug ?? null,
+  };
+}
+
 function companyPayload(body: DbRow, workspaceId: string, userId: string, isCreate: boolean): { payload?: DbRow; error?: string } {
   const name = String(body.name ?? "").trim().slice(0, 200);
   if (isCreate && !name) return { error: "Company name is required" };
@@ -800,7 +911,7 @@ async function company(request: Request, id: string) {
   const response = await dbFetch(`crm_organizations?id=eq.${id}&workspace_id=eq.${viewer.user.workspaceId}&select=${COMPANY_SELECT}&limit=1`);
   const row = first(response.ok ? await response.json() : []);
   if (!row) return json(request, { error: "Company not found" }, 404);
-  return json(request, { data: { ...row, is_archived: Boolean(row.archived_at) } });
+  return json(request, { data: companyView(row) });
 }
 
 async function companies(request: Request) {
@@ -816,7 +927,7 @@ async function companies(request: Request) {
   const response = await dbFetch(`crm_organizations?${params}`, { headers: { Prefer: "count=exact" } });
   const rows = (response.ok ? await response.json() : []) as DbRow[];
   const range = response.headers.get("content-range") ?? "*/0"; const total = Number(range.split("/")[1] ?? rows.length) || rows.length;
-  const items = rows.map((row) => ({ ...row, is_archived: Boolean(row.archived_at) }));
+  const items = rows.map(companyView);
   return json(request, { data: { items, meta: { page, pageSize, totalCount: total, totalPages: Math.max(1, Math.ceil(total / pageSize)) } } });
 }
 
@@ -828,7 +939,7 @@ async function createCompany(request: Request) {
   if (!response.ok) return json(request, { error: "Company could not be created" }, response.status === 409 ? 409 : 400);
   const row = first(await response.json()); if (!row) return json(request, { error: "Company could not be read after creation" }, 500);
   await recordActivity(viewer.user.workspaceId, "company", String(row.id), "company_created", viewer.user.id, { name: row.name });
-  return json(request, { data: { ...row, is_archived: false } }, 201);
+  return json(request, { data: companyView(row) }, 201);
 }
 
 async function updateCompany(request: Request, id: string) {
@@ -844,7 +955,7 @@ async function updateCompany(request: Request, id: string) {
   if (!response.ok) return json(request, { error: "Company could not be updated" }, response.status === 409 ? 409 : 400);
   const row = first(await response.json()); if (!row) return json(request, { error: "Company not found" }, 404);
   await recordActivity(viewer.user.workspaceId, "company", id, "company_updated", viewer.user.id, { fields: Object.keys(normalized.payload) });
-  return json(request, { data: { ...row, is_archived: Boolean(row.archived_at) } });
+  return json(request, { data: companyView(row) });
 }
 
 async function archiveCompany(request: Request, id: string) {
@@ -864,7 +975,7 @@ async function restoreCompany(request: Request, id: string) {
   if (!response.ok) return json(request, { error: "Company could not be restored" }, 400);
   const row = first(await response.json()); if (!row) return json(request, { error: "Company not found" }, 404);
   await recordActivity(viewer.user.workspaceId, "company", id, "company_restored", viewer.user.id, {});
-  return json(request, { data: { ...row, is_archived: false } });
+  return json(request, { data: companyView(row) });
 }
 
 async function companyContacts(request: Request, id: string) {
@@ -874,7 +985,7 @@ async function companyContacts(request: Request, id: string) {
   const links = await dbFetch(`crm_contact_organizations?organization_id=eq.${id}&select=contact_id,role,is_primary,created_at`); const linkRows = (links.ok ? await links.json() : []) as DbRow[];
   const ids = linkRows.map((row) => String(row.contact_id)).filter((value) => UUID_RE.test(value));
   const contactsResponse = ids.length ? await dbFetch(`crm_contacts?id=in.(${ids.join(",")})&workspace_id=eq.${viewer.user.workspaceId}&deleted_at=is.null&select=id,display_name,first_name,last_name,primary_email,primary_phone,lifecycle_stage,created_at,updated_at&order=display_name.asc`) : null;
-  const contacts = contactsResponse?.ok ? await contactsResponse.json() : [];
+  const contacts = contactsResponse?.ok ? (await contactsResponse.json() as DbRow[]).map(contactView) : [];
   return json(request, { data: { items: contacts, meta: { page: 1, pageSize: contacts.length, totalCount: contacts.length, totalPages: 1 } } });
 }
 
@@ -1060,6 +1171,19 @@ Deno.serve(async (request: Request) => {
     if (request.method === "POST" && path.startsWith("/automation-executions/") && path.endsWith("/retry")) return automations.retryAutomationExecution(request, path.split("/")[2]);
     if (request.method === "POST" && path.startsWith("/automation-executions/") && path.endsWith("/skip")) return automations.skipAutomationExecution(request, path.split("/")[2]);
     if (request.method === "GET" && path.startsWith("/automation-executions/")) return automations.getAutomationExecution(request, path.split("/")[2]);
+
+    // ---- Redirects ----
+    // /redirects/resolve is public (called by the Cloudflare Pages Function
+    // on behalf of anonymous visitors) and must be checked before the
+    // generic /redirects/:id handlers below, which would otherwise treat
+    // "resolve" as an id.
+    if (request.method === "GET" && path === "/redirects/resolve") return redirects.resolveRedirect(request);
+    if (request.method === "GET" && path === "/redirects") return redirects.listRedirects(request);
+    if (request.method === "POST" && path === "/redirects") return redirects.createRedirect(request);
+    if (request.method === "GET" && path.startsWith("/redirects/") && path.endsWith("/clicks")) return redirects.listRedirectClicks(request, path.split("/")[2]);
+    if (request.method === "GET" && path.startsWith("/redirects/") && path.split("/").length === 3) return redirects.getRedirect(request, path.split("/")[2]);
+    if (request.method === "PATCH" && path.startsWith("/redirects/") && path.split("/").length === 3) return redirects.updateRedirect(request, path.split("/")[2]);
+    if (request.method === "DELETE" && path.startsWith("/redirects/") && path.split("/").length === 3) return redirects.deleteRedirect(request, path.split("/")[2]);
 
     // ---- Reports ----
     if (request.method === "GET" && path.startsWith("/analytics/reports/")) return reports.getAnalyticsReport(request, path.split("/")[3]);

@@ -308,6 +308,24 @@ def _last_message(conv: dict) -> dict:
     return conv.get("lastMessage") or {}
 
 
+def _parse_api_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _latest_activity_iso(api_activity: str | None, last_message_sent_at: str | None) -> str | None:
+    """Prefer the latest actual message timestamp over stale API thread activity."""
+    api_dt = _parse_api_dt(api_activity)
+    msg_dt = _parse_api_dt(last_message_sent_at)
+    if msg_dt and (not api_dt or msg_dt > api_dt):
+        return last_message_sent_at
+    return api_activity or last_message_sent_at
+
+
 def upsert_campaign(sb: Client, camp: dict) -> str:
     """Upsert a campaign row; return its UUID.
 
@@ -348,7 +366,7 @@ def upsert_conversation(sb: Client, conv: dict) -> str:
         "last_message_content": lm.get("content"),
         "last_message_sent_at": lm.get("sentAt"),
         "last_message_direction": lm.get("direction"),
-        "last_activity_at": conv.get("lastActivityAt"),
+        "last_activity_at": _latest_activity_iso(conv.get("lastActivityAt"), lm.get("sentAt")),
         "unread_count": conv.get("unreadCount", 0) or 0,
         "created_at": conv.get("createdAt"),
         "updated_at": conv.get("updatedAt"),

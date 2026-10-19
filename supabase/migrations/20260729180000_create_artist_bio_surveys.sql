@@ -108,6 +108,16 @@ CREATE POLICY "Admins can select artist_bio_survey_results" ON artist_bio_survey
 -- Therefore, we only need to set up select policies for admins.
 
 -- Insert trigger to update updated_at
+CREATE OR REPLACE FUNCTION public.update_updated_at_column()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    NEW.updated_at = NOW();
+    RETURN NEW;
+END;
+$$;
+
 CREATE TRIGGER update_artist_bio_surveys_updated_at
     BEFORE UPDATE ON artist_bio_surveys
     FOR EACH ROW
@@ -117,22 +127,6 @@ CREATE TRIGGER update_artist_bio_survey_results_updated_at
     BEFORE UPDATE ON artist_bio_survey_results
     FOR EACH ROW
     EXECUTE FUNCTION update_updated_at_column();
-
--- We need the update_updated_at_column function if it doesn't exist.
--- Let's check if it exists; if not, create it.
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'update_updated_at_column') THEN
-        CREATE OR REPLACE FUNCTION update_updated_at_column()
-        RETURNS TRIGGER AS $$
-        BEGIN
-            NEW.updated_at = NOW();
-            RETURN NEW;
-        END;
-        $$ LANGUAGE plpgsql;
-    END IF;
-END
-$$;
 
 -- Grant usage on schema to authenticated? Not needed for RLS.
 -- We'll leave it as is.

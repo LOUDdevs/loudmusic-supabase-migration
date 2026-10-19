@@ -138,10 +138,11 @@ Authorization: Bearer <anon-key-or-user-jwt>
 - Current deployment status: ACTIVE
 - Current smoke status: `200 OK` for `/api/studios`
 - Routes:
-  - `GET /api/studios` — list studios, currently capped at 100 in function
+  - `GET /api/studios` — list studios; `limit` defaults to `100` and `offset` defaults to `0`
   - `GET /api/studio/{slug}` — single studio by slug
-  - `GET /api/search?q=<query>` — name search
-  - `GET /api/nearby?lat=<lat>&lng=<lng>&radius=<radius>&limit=<limit>` — real radius filtering using studio coordinates; returns nearest studios sorted by `distance_miles`
+  - `GET /api/search?q=<query>` — name search; `limit` defaults to `50` and `offset` defaults to `0`
+  - `GET /api/nearby?lat=<lat>&lng=<lng>&radius=<radius>&limit=<limit>` — radius-filtered list; `limit` defaults to `50`
+  - `GET /api/nearby` returns the first 500 matching studios before the final in-memory limit; it intentionally does not expose offset because offsetting before radius filtering changes the nearest results.
 
 Example:
 
@@ -150,6 +151,8 @@ curl "$SUPABASE_URL/functions/v1/studio-directory/api/studios" \
   -H "apikey: $SUPABASE_ANON_KEY" \
   -H "Authorization: Bearer $SUPABASE_ANON_KEY"
 ```
+
+The public list, search, nearby, and single-studio responses use the explicit public-safe field projections shown in the source; `photos`, `contact_data`, and `search_vector` are omitted. Successful public GET responses use `Cache-Control: public, max-age=60, stale-while-revalidate=300`; non-public and error responses use `Cache-Control: no-store`.
 
 ### `audio-analysis`
 
@@ -188,8 +191,17 @@ Example:
 ```bash
 curl "$SUPABASE_URL/functions/v1/artist-enrichment/api/artists" \
   -H "apikey: $SUPABASE_ANON_KEY" \
-  -H "Authorization: Bearer $SUPABASE_ANON_KEY"
+  -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY"
 ```
+
+The public list and search responses use the explicit fields
+`id,spotify_id,chartmetric_id,name,image_url,genres,popularity,followers,
+social_urls,career_stage,country,bio,web_url,enhanced_at,created_at,updated_at`;
+`full_data` and `contact_data` are intentionally excluded. `limit` defaults to
+`100` for `/api/artists` and `50` for search, and `offset` defaults to `0` and
+is clamped to `0..10000` for both routes. Successful public GET responses use
+`Cache-Control: public, max-age=60, stale-while-revalidate=300`; non-public and
+error responses use `Cache-Control: no-store`.
 
 ## Verification commands
 
@@ -222,3 +234,19 @@ The script fetches anon credentials via Supabase CLI when available and does not
 4. Replace deprecated `auth.role()` policy checks with explicit `TO authenticated` / `TO service_role` policies in a reviewed migration.
 5. Add cursor/offset pagination parameters to Edge Function list routes before exposing large lists to production clients.
 6. Consider public-safe views for `studios` and `artist` so private/contact-heavy columns are not exposed directly through public REST endpoints.
+
+## WordPress integration (loudapp)
+
+The Fluent Community portal (`LOUDdevs/loudapp`) consumes backends as follows:
+
+| WordPress plugin | Backend | Public hostname | Contract |
+|------------------|---------|-----------------|----------|
+| `audio-tagging-upload` | LOUDworker FastAPI | `https://analysis-api.loudmusic.io` | `POST /api/audio/analyze` (multipart `file`) |
+| `matchering` | LOUDworker mastering | `https://api.loudmusic.io` | `POST /process/` (authenticated WP proxy only) |
+| `loudmusic-agent` | Orchestrates multiple | — | REST `loudmusic-agent/v1` + server-side tools |
+| `late-wp-plugin-install-2` | Late API | — | REST `late-plugin/v1` |
+| Future queue path | Supabase Edge Function | `/functions/v1/audio-analysis` | `POST /api/analyze`, `GET /api/results?job_id=` |
+
+WordPress docs: `loudapp/docs/API.md`, `loudapp/docs/API-GATEWAY.md`
+
+**Auth rule:** Portal users never call LOUDworker or Supabase service role directly. WordPress session + nonce is the auth boundary.

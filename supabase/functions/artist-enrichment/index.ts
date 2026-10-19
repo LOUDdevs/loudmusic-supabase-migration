@@ -6,10 +6,37 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
 }
 
-function jsonResponse(body: unknown, status = 200) {
+const publicReadCacheControl = 'public, max-age=60, stale-while-revalidate=300'
+
+// Keep public reads narrow: omit full_data, contact_data, and private enrichment payloads.
+const ARTIST_PUBLIC_FIELDS = 'id,spotify_id,chartmetric_id,name,image_url,genres,popularity,followers,social_urls,career_stage,country,bio,web_url,enhanced_at,created_at,updated_at'
+
+function isPublicCacheableRequest(req: Request): boolean {
+  const anonKey = Deno.env.get('SUPABASE_ANON_KEY') ?? ''
+  const authorization = req.headers.get('Authorization') ?? ''
+  const apikey = req.headers.get('apikey') ?? ''
+  const isPublishableAuthorization = authorization.startsWith('Bearer sb_publishable_')
+  const isServiceApiKey = apikey.startsWith('sb_secret_') || /^eyJ[^.]+\.[^.]+\.[^.]+$/.test(apikey) && (() => {
+    try {
+      const payload = JSON.parse(atob(apikey.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')))
+      return payload.role === 'service_role'
+    } catch (_) { return false }
+  })()
+  const isAnonymousAuthorization = !authorization || authorization === anonKey || authorization === `Bearer ${anonKey}` || isPublishableAuthorization
+  return isAnonymousAuthorization && !isServiceApiKey
+}
+
+function jsonResponse(body: unknown, status = 200, cachePublicRead = false) {
+  const headers: Record<string, string> = { ...corsHeaders, 'Content-Type': 'application/json' }
+  if (cachePublicRead && status >= 200 && status < 300) {
+    headers['Cache-Control'] = publicReadCacheControl
+    headers['Vary'] = 'Authorization, apikey'
+  } else {
+    headers['Cache-Control'] = 'no-store'
+  }
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    headers,
   })
 }
 
@@ -21,6 +48,11 @@ function bearer(req: Request): string {
 function boundedLimit(value: string | null, fallback: number, maximum = 100): number {
   const parsed = Number(value ?? fallback)
   return Number.isFinite(parsed) ? Math.min(Math.max(Math.trunc(parsed), 1), maximum) : fallback
+}
+
+function boundedOffset(value: string | null, maximum = 10000): number {
+  const parsed = Number(value ?? 0)
+  return Number.isFinite(parsed) ? Math.min(Math.max(Math.trunc(parsed), 0), maximum) : 0
 }
 
 function createPublicClient(req: Request): SupabaseClient {
@@ -82,27 +114,30 @@ serve(async (req) => {
 
     if (path === '/api/artists' && req.method === 'GET') {
       const limit = boundedLimit(url.searchParams.get('limit'), 100)
+      const offset = boundedOffset(url.searchParams.get('offset'))
       const { data, error } = await publicClient
         .from('artist')
-        .select('*')
+        .select(ARTIST_PUBLIC_FIELDS)
         .order('enhanced_at', { ascending: false })
-        .limit(limit)
+        .order('id')
+        .range(offset, offset + limit - 1)
 
       if (error) throw error
-      return jsonResponse({ success: true, data })
+      return jsonResponse({ success: true, data }, 200, isPublicCacheableRequest(req))
     }
 
     if (path === '/api/artists/search' && req.method === 'GET') {
       const q = url.searchParams.get('q') || ''
       const limit = boundedLimit(url.searchParams.get('limit'), 50)
+      const offset = boundedOffset(url.searchParams.get('offset'))
       const { data, error } = await publicClient
         .from('artist')
-        .select('*')
+        .select(ARTIST_PUBLIC_FIELDS)
         .ilike('name', `%${q}%`)
-        .limit(limit)
+        .range(offset, offset + limit - 1)
 
       if (error) throw error
-      return jsonResponse({ success: true, data })
+      return jsonResponse({ success: true, data }, 200, isPublicCacheableRequest(req))
     }
 
     if (path === '/api/artists/enrich' && req.method === 'POST') {

@@ -9,6 +9,7 @@ from scripts.marketing.calendar_ics import (
     build_attachments_metadata,
     extract_ics_blobs,
     parse_ics,
+    parse_text_calendar_drafts,
     should_upsert,
     subject_looks_like_invite,
 )
@@ -103,7 +104,45 @@ def test_should_upsert_sequence():
 def test_subject_heuristic():
     assert subject_looks_like_invite("Invitation: Quarterly review") is True
     assert subject_looks_like_invite("Your event has been scheduled") is True
+    assert subject_looks_like_invite("New Booking: Ikill Orion @ 2026-07-10 14:00:00") is True
+    assert subject_looks_like_invite("Meeting Reminder with Derrick McMichael II @ 2026-07-07 17:00:00") is True
     assert subject_looks_like_invite("Hello there") is False
+
+
+def test_parse_text_calendar_drafts_from_fluent_booking_email():
+    body = """A NEW EVENT HAS BEEN SCHEDULED
+
+-------------------------
+
+EVENT NAME
+
+Discovery Call with Ikill Orion
+
+WHEN
+
+Fri Jul 10, 2026 02:00pm (America/New_York)
+
+WHO
+
+* Derrick McMichael II - Organizer
+* Ikill Orion (lekil.usa@gmail.com)
+
+LOCATION
+
+https://docs.loudmusic.io/call/example
+"""
+    drafts = parse_text_calendar_drafts(
+        subject="New Booking: Ikill Orion @ 2026-07-10 14:00:00",
+        body_text=body,
+        sender_email="hello@loudmusic.io",
+    )
+    assert len(drafts) == 1
+    assert drafts[0].summary == "Discovery Call with Ikill Orion"
+    assert drafts[0].status == "confirmed"
+    assert drafts[0].starts_at == "2026-07-10T18:00:00+00:00"
+    assert drafts[0].location == "https://docs.loudmusic.io/call/example"
+    assert drafts[0].attendees[0]["email"] == "lekil.usa@gmail.com"
+    assert "BEGIN:VCALENDAR" in drafts[0].raw_ics
 
 
 def test_sanitize_ics_for_caldav_strips_method():

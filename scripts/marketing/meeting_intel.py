@@ -36,6 +36,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
 
+from .derrick_voice import voice_prompt_block
+
 log = logging.getLogger("meeting_intel")
 
 # ---------------------------------------------------------------------------
@@ -694,17 +696,6 @@ Every message has a purpose. Classify the conversation stage and pick the
 smallest useful next step before writing. Then output a metadata block followed
 by the draft on a new line.
 
-DERICK'S VOICE
-- Spoken-first, direct, warm, specific. One person replying to one person.
-- Use simple language: traction, momentum, make a living from music, systems,
-  real next step.
-- No corporate filler: leverage, synergy, game-changing, next-level, I hope
-  this finds you well, just checking in, picking your brain.
-- No hype, emoji walls, hashtags, fake urgency, or invented proof.
-- Avoid em dashes as a habit. Use commas, periods, and line breaks.
-- If the thread lacks enough context, ask one grounded clarifying question
-  instead of pretending.
-
 LINKEDIN MESSAGE RULES
 - Respect the latest thread direction. If Derrick was the last sender, write a
   purposeful follow-up, not a fake reply.
@@ -874,6 +865,8 @@ def build_meeting_intel_prompt(
     label = "LinkedIn conversation"
     parts: list[str] = []
     parts.append(MEETING_INTEL_SYSTEM_PROMPT.rstrip())
+    parts.append("")
+    parts.append(voice_prompt_block())
     parts.append("")
 
     if user_instructions:

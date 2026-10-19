@@ -68,13 +68,23 @@ def _silence_noisy_loggers() -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
-def configure_logging(name: str, level: int = logging.INFO) -> logging.Logger:
+def configure_logging(
+    name: str,
+    level: int = logging.INFO,
+    *,
+    stream=None,
+) -> logging.Logger:
     """Set up stdout logging in a cron-friendly single-line format.
 
     Also silences third-party HTTP transport loggers (httpx, httpcore, urllib3)
     so per-request lines do not pollute the user-facing Telegram message.
     """
-    logging.basicConfig(level=level, format=_LOG_FORMAT, datefmt=_DATE_FORMAT, stream=sys.stdout)
+    logging.basicConfig(
+        level=level,
+        format=_LOG_FORMAT,
+        datefmt=_DATE_FORMAT,
+        stream=stream or sys.stdout,
+    )
     _silence_noisy_loggers()
     return logging.getLogger(name)
 
