@@ -1,0 +1,88 @@
+# Public front door for the self-hosted Hermes stack. Only what browsers and partner apps need is
+# exposed; everything else on the private gateway (Studio, pg-meta, realtime, graphql, other
+# functions, Auth admin/signup, Storage reads/listing) is a 404 here.
+#
+#   Edge Functions   loudmusic-v1, artist-bio-survey (public form), studio-directory and
+#                    artist-enrichment (called by the LOUDapp gateway, which sends its own key)
+#   Survey admin     /auth/v1/{token,user,logout} and GET of the two survey tables on /rest/v1;
+#                    RLS limits those tables to JWTs with app_metadata.admin = true
+#   Resume uploads   POST-only to /storage/v1/object/job-applications/applications/<uuid>.<ext>;
+#                    the bucket policy allows INSERT only, so nothing can be listed or read back
+map $http_origin $cors_origin {
+    default "";
+    "https://loudmusic.io" $http_origin;
+    "https://www.loudmusic.io" $http_origin;
+    "https://survey.loudmusic.io" $http_origin;
+    "https://dashboard.loudmusic.io" $http_origin;
+}
+# Requests with no Origin (curl, server to server) pass; a browser Origin must be one of the above.
+map $http_origin $origin_ok {
+    default 0;
+    "" 1;
+    "https://loudmusic.io" 1;
+    "https://www.loudmusic.io" 1;
+    "https://survey.loudmusic.io" 1;
+    "https://dashboard.loudmusic.io" 1;
+}
+# Cloud Run appends the real client as the last X-Forwarded-For element; the first can be forged.
+map $http_x_forwarded_for $client_ip {
+    default $remote_addr;
+    ~([^,\s]+)\s*$ $1;
+}
+limit_req_zone $client_ip zone=auth_token:2m rate=20r/m;
+limit_req_zone $client_ip zone=uploads:2m rate=30r/m;
+
+server {
+    listen ${PORT};
+    server_name _;
+    client_max_body_size 12m;
+
+    location ~ ^/functions/v1/(loudmusic-v1|artist-bio-survey|studio-directory|artist-enrichment)(/|$) {
+        proxy_pass http://${UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 150s;
+    }
+
+    # Password sign-in and token refresh only (signup is also disabled upstream).
+    location = /auth/v1/token {
+        include /etc/nginx/snippets/cors.inc;
+        if ($request_method != POST) { return 405 '{"error":"method_not_allowed"}'; }
+        if ($arg_grant_type !~ ^(password|refresh_token)$) { return 400 '{"error":"unsupported_grant_type"}'; }
+        limit_req zone=auth_token burst=10 nodelay;
+        proxy_pass http://${UPSTREAM};
+    }
+    location = /auth/v1/user {
+        include /etc/nginx/snippets/cors.inc;
+        if ($request_method != GET) { return 405 '{"error":"method_not_allowed"}'; }
+        proxy_pass http://${UPSTREAM};
+    }
+    location = /auth/v1/logout {
+        include /etc/nginx/snippets/cors.inc;
+        if ($request_method != POST) { return 405 '{"error":"method_not_allowed"}'; }
+        proxy_pass http://${UPSTREAM};
+    }
+
+    # Survey admin reads. Writes, other tables and the OpenAPI root are not reachable.
+    location ~ ^/rest/v1/(artist_bio_surveys|artist_bio_survey_results)$ {
+        include /etc/nginx/snippets/cors.inc;
+        if ($request_method != GET) { return 405 '{"error":"method_not_allowed"}'; }
+        proxy_pass http://${UPSTREAM};
+    }
+
+    location ~ "^/storage/v1/object/job-applications/applications/[0-9A-Fa-f-]{36}\.[A-Za-z0-9]{1,8}$" {
+        include /etc/nginx/snippets/cors.inc;
+        if ($request_method != POST) { return 405 '{"error":"method_not_allowed"}'; }
+        limit_req zone=uploads burst=10 nodelay;
+        proxy_pass http://${UPSTREAM};
+    }
+
+    location / {
+        default_type application/json;
+        return 404 '{"error":"not_found"}';
+    }
+}
