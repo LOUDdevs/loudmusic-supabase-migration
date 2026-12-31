@@ -8,7 +8,7 @@ proxy_hide_header Access-Control-Allow-Credentials;
 proxy_hide_header Access-Control-Max-Age;
 add_header Access-Control-Allow-Origin $cors_origin always;
 add_header Access-Control-Allow-Methods "GET, POST, OPTIONS" always;
-add_header Access-Control-Allow-Headers "apikey, authorization, content-type, x-client-info, x-supabase-api-version, x-upsert, cache-control" always;
+add_header Access-Control-Allow-Headers "apikey, authorization, content-type, x-client-info, x-supabase-api-version, x-upsert, cache-control, accept, accept-profile, content-profile, prefer, range, x-retry-count" always;
 add_header Access-Control-Expose-Headers "content-range, content-length" always;
 add_header Access-Control-Max-Age 600 always;
 add_header Vary Origin always;
