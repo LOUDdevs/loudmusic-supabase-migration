@@ -1,0 +1,25 @@
+# Public front door for the two Hermes Edge Functions that browsers and partner apps call. Everything
+# else on the self-hosted Supabase gateway (Auth, REST, Storage, Studio, other functions) stays private.
+# loudmusic-v1 authenticates protected routes itself (bearer token + workspace membership); funnel pages
+# and events are public by design. artist-bio-survey is a public form with its own rate limit.
+server {
+    listen ${PORT};
+    server_name _;
+    client_max_body_size 12m;
+
+    location ~ ^/functions/v1/(loudmusic-v1|artist-bio-survey)(/|$) {
+        proxy_pass http://${UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 150s;
+    }
+
+    location / {
+        default_type application/json;
+        return 404 '{"error":"not_found"}';
+    }
+}
